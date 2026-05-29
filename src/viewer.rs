@@ -68,6 +68,9 @@ struct Scene {
     pocket_mode: PocketMode,
     entry_strategy: EntryStrategy,
     ramp_angle: f32,
+    radial_stock: f32,
+    axial_stock: f32,
+    finishing_pass: bool,
 
     // Workflow
     loaded_filename: String,
@@ -151,6 +154,9 @@ impl Scene {
             pocket_mode: PocketMode::ClearInside,
             entry_strategy: EntryStrategy::Helix,
             ramp_angle: 3.0,
+            radial_stock: 0.0,
+            axial_stock: 0.0,
+            finishing_pass: false,
 
             filter_tolerance: 0.05,
             smoothing_tolerance: 0.0, // Default smoothing
@@ -1442,6 +1448,12 @@ impl eframe::App for Viewer {
                      ui.radio_value(&mut scene.0.entry_strategy, EntryStrategy::Ramp, "Ramp");
                      ui.radio_value(&mut scene.0.entry_strategy, EntryStrategy::Plunge, "Plunge (Direct)");
                      ui.add(egui::Slider::new(&mut scene.0.ramp_angle, 0.5..=15.0).text("Ramp Angle (deg)"));
+
+                     ui.separator();
+                     ui.label("Stock to Leave:");
+                     ui.add(egui::DragValue::new(&mut scene.0.radial_stock).speed(0.01).prefix("Radial: ").suffix(" mm").clamp_range(0.0..=5.0));
+                     ui.add(egui::DragValue::new(&mut scene.0.axial_stock).speed(0.01).prefix("Axial: ").suffix(" mm").clamp_range(0.0..=5.0));
+                     ui.checkbox(&mut scene.0.finishing_pass, "Finishing Pass");
                         
                      if ui.button("Generate Toolpath").clicked() {
                         let mut moves = Vec::new();
@@ -1486,6 +1498,9 @@ impl eframe::App for Viewer {
                                          scene.0.pocket_mode,
                                          scene.0.entry_strategy,
                                          scene.0.ramp_angle,
+                                         scene.0.radial_stock,
+                                         scene.0.axial_stock,
+                                         scene.0.finishing_pass,
                                      );
                                 } else {
                                     println!("Please select a face or loop for Pocketing");
@@ -1505,6 +1520,8 @@ impl eframe::App for Viewer {
                                     face_normal,
                                     scene.0.entry_strategy,
                                     scene.0.ramp_angle,
+                                    scene.0.radial_stock,
+                                    scene.0.finishing_pass,
                                 );
                             },
                             ToolpathStrategy::Adaptive => {
@@ -1521,6 +1538,9 @@ impl eframe::App for Viewer {
                                     scene.0.pocket_mode,
                                     scene.0.entry_strategy,
                                     scene.0.ramp_angle,
+                                    scene.0.radial_stock,
+                                    scene.0.axial_stock,
+                                    scene.0.finishing_pass,
                                 );
                             },
                         }
