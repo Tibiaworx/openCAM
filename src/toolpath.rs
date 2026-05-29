@@ -56,6 +56,19 @@ pub enum ContourSide {
     Outside,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum PocketMode {
+    ClearInside,
+    ClearOutside,
+    ContourOnly,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum EntryStrategy {
+    Plunge,
+    Ramp,
+    Helix,
+}
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ToolpathMove {
@@ -130,44 +143,183 @@ fn poly_contains_point(poly: &Polyline, pt: cavalier_contours::core::math::Vecto
     intersections % 2 == 1
 }
 
+/// Build a 2D coordinate frame from a face normal.
+/// Returns (u_axis, v_axis, origin) where u and v span the face plane.
+fn face_frame(normal: Vec3, boundary_loops: &[Vec<Vec3>]) -> (Vec3, Vec3, Vec3) {
+    let n = normal.normalize();
+
+    // Pick a reference vector not parallel to the normal
+    let ref_vec = if n.z.abs() > 0.9 { vec3(1.0, 0.0, 0.0) } else { vec3(0.0, 0.0, 1.0) };
+    let u = n.cross(ref_vec).normalize();
+    let v = n.cross(u).normalize();
+
+    // Origin = centroid of all boundary points
+    let mut sum = vec3(0.0, 0.0, 0.0);
+    let mut count = 0u32;
+    for lp in boundary_loops {
+        for p in lp {
+            sum += *p;
+            count += 1;
+        }
+    }
+    let origin = if count > 0 { sum / count as f32 } else { vec3(0.0, 0.0, 0.0) };
+    (u, v, origin)
+}
+
+/// Project a 3D point onto a face plane, returning 2D coordinates.
+fn project_to_face(p: Vec3, u: Vec3, v: Vec3, origin: Vec3) -> (f64, f64) {
+    let d = p - origin;
+    (d.dot(u) as f64, d.dot(v) as f64)
+}
+
+/// Unproject a 2D face-plane point back to 3D at a given depth along the cutting axis.
+/// For a horizontal face (normal ~= Z), this puts points at the given z.
+/// For other faces, it reconstructs the 3D position on the face plane.
+fn unproject_from_face(px: f64, py: f64, u: Vec3, v: Vec3, origin: Vec3) -> Vec3 {
+    origin + u * px as f32 + v * py as f32
+}
+
+fn generate_helix_entry(
+    center: Vec3,
+    from_z: f32,
+    to_z: f32,
+    tool: &Tool,
+    ramp_angle_deg: f32,
+) -> (Vec<ToolpathMove>, Vec3) {
+    let mut moves = Vec::new();
+    let descent = (from_z - to_z).abs();
+    if descent < 0.001 {
+        return (moves, vec3(center.x, center.y, to_z));
+    }
+
+    let helix_radius = tool.diameter * 0.375;
+    let ramp_rad = ramp_angle_deg.to_radians();
+    let circumference = 2.0 * std::f32::consts::PI * helix_radius;
+    let z_per_rev = (circumference * ramp_rad.tan()).max(0.01);
+
+    let total_revs = descent / z_per_rev;
+    let steps_per_rev = 36_usize;
+    let total_steps = ((total_revs * steps_per_rev as f32).ceil() as usize).max(1);
+    let angle_step = 2.0 * std::f32::consts::PI / steps_per_rev as f32;
+    let z_step = descent / total_steps as f32;
+
+    let mut cursor = vec3(center.x + helix_radius, center.y, from_z);
+
+    for step in 1..=total_steps {
+        let angle = step as f32 * angle_step;
+        let z = (from_z - step as f32 * z_step).max(to_z);
+        let x = center.x + helix_radius * angle.cos();
+        let y = center.y + helix_radius * angle.sin();
+        let pt = vec3(x, y, z);
+        moves.push(ToolpathMove { from: cursor, to: pt, is_rapid: false });
+        cursor = pt;
+    }
+
+    let final_pt = vec3(center.x + helix_radius, center.y, to_z);
+    if (cursor - final_pt).magnitude() > 0.01 {
+        moves.push(ToolpathMove { from: cursor, to: final_pt, is_rapid: false });
+        cursor = final_pt;
+    }
+
+    (moves, cursor)
+}
+
+fn generate_ramp_entry(
+    start_pt: Vec3,
+    ramp_toward: Vec3,
+    from_z: f32,
+    to_z: f32,
+    ramp_angle_deg: f32,
+) -> (Vec<ToolpathMove>, Vec3) {
+    let mut moves = Vec::new();
+    let descent = (from_z - to_z).abs();
+    if descent < 0.001 {
+        return (moves, vec3(start_pt.x, start_pt.y, to_z));
+    }
+
+    let ramp_rad = ramp_angle_deg.to_radians();
+    let dir = vec3(ramp_toward.x - start_pt.x, ramp_toward.y - start_pt.y, 0.0);
+    let seg_len = dir.magnitude();
+    if seg_len < 0.01 {
+        let pt = vec3(start_pt.x, start_pt.y, to_z);
+        moves.push(ToolpathMove { from: vec3(start_pt.x, start_pt.y, from_z), to: pt, is_rapid: false });
+        return (moves, pt);
+    }
+    let dir_n = dir / seg_len;
+
+    let ramp_length = seg_len.min(50.0);
+    let z_per_pass = (ramp_length * ramp_rad.tan()).max(0.01);
+
+    let end_xy = vec3(start_pt.x + dir_n.x * ramp_length, start_pt.y + dir_n.y * ramp_length, 0.0);
+    let mut cursor = vec3(start_pt.x, start_pt.y, from_z);
+    let mut current_z = from_z;
+
+    while current_z > to_z + 0.001 {
+        let next_z = (current_z - z_per_pass).max(to_z);
+        let fwd = vec3(end_xy.x, end_xy.y, next_z);
+        moves.push(ToolpathMove { from: cursor, to: fwd, is_rapid: false });
+        cursor = fwd;
+        current_z = next_z;
+
+        if current_z <= to_z + 0.001 { break; }
+
+        let next_z2 = (current_z - z_per_pass).max(to_z);
+        let ret = vec3(start_pt.x, start_pt.y, next_z2);
+        moves.push(ToolpathMove { from: cursor, to: ret, is_rapid: false });
+        cursor = ret;
+        current_z = next_z2;
+    }
+
+    (moves, cursor)
+}
+
 pub fn generate_pocket(
-    boundary_loops: &Vec<Vec<Vec3>>, // Multi-loop support
+    boundary_loops: &Vec<Vec<Vec3>>,
     tool: &Tool,
     params: &CuttingParameters,
     start_z: f32,
     end_z: f32,
     filter_tolerance: f32,
     smoothing_tolerance: f32,
+    face_normal: Option<Vec3>,
+    mode: PocketMode,
+    entry: EntryStrategy,
+    ramp_angle: f32,
 ) -> Vec<ToolpathMove> {
     let mut moves = Vec::new();
     println!("--- Generate Pocket Start ---");
+    println!("Mode: {:?}", mode);
     println!("Boundary Loops: {}", boundary_loops.len());
     println!("Params: StartZ={}, EndZ={}, DepthCut={}", start_z, end_z, params.depth_of_cut);
     println!("Tool: Dia={}", tool.diameter);
-    
+
     let tool_radius = tool.diameter as f64 * 0.5;
-    
-    // Convert inputs to Polyline
+
+    let normal = face_normal.unwrap_or(vec3(0.0, 0.0, 1.0));
+    let (u_axis, v_axis, origin) = face_frame(normal, boundary_loops);
+
     let mut pattern_contours = Vec::new();
     for loop_pts in boundary_loops {
         println!("  Loop with {} points", loop_pts.len());
         let mut poly = Polyline::new();
-        for p in loop_pts { poly.add_vertex(PlineVertex::new(p.x as f64, p.y as f64, 0.0)); }
+        for p in loop_pts {
+            let (px, py) = project_to_face(*p, u_axis, v_axis, origin);
+            poly.add_vertex(PlineVertex::new(px, py, 0.0));
+        }
         poly.set_is_closed(true);
+        let area = poly.area();
+        println!("    2D area: {:.2}", area);
         pattern_contours.push(poly);
     }
-    
-    // Smoothing
+
     if smoothing_tolerance > 0.001 {
-         println!("Applying smoothing: {}", smoothing_tolerance);
          let mut smoothed_contours = Vec::new();
          for p in &pattern_contours {
-             // Use 1-arg parallel_offset (CavalierContours 0.7+)
              let eroded = p.parallel_offset(-smoothing_tolerance as f64);
              for e_poly in eroded {
                  let dilated = e_poly.parallel_offset(smoothing_tolerance as f64);
                  for d_poly in dilated {
-                      let eroded2 = d_poly.parallel_offset(-smoothing_tolerance as f64); // Extra pass
+                      let eroded2 = d_poly.parallel_offset(-smoothing_tolerance as f64);
                       smoothed_contours.extend(eroded2);
                  }
              }
@@ -175,14 +327,14 @@ pub fn generate_pocket(
          if !smoothed_contours.is_empty() { pattern_contours = smoothed_contours; }
     }
 
-    if pattern_contours.is_empty() { 
+    if pattern_contours.is_empty() {
         println!("No contours after conversion/smoothing.");
-        return moves; 
+        return moves;
     }
-    
-    // Winding Logic
+
+    // Winding: ensure outermost loop is CCW, inner loops CW
     pattern_contours.sort_by(|a, b| b.area().abs().partial_cmp(&a.area().abs()).unwrap_or(std::cmp::Ordering::Equal));
-    
+
     let mut hierarchy: Vec<(Polyline, usize)> = Vec::new();
     for p in &pattern_contours {
         let mut level = 0;
@@ -194,7 +346,7 @@ pub fn generate_pocket(
         }
         hierarchy.push((p.clone(), level));
     }
-    
+
     let mut resolved_contours = Vec::new();
     for (mut p, level) in hierarchy {
         let area = p.area();
@@ -203,39 +355,50 @@ pub fn generate_pocket(
         else if !should_be_ccw && area > 0.0 { p.invert_direction_mut(); }
         resolved_contours.push(p);
     }
-    
+
     let mut current_shape = Shape::from_plines(resolved_contours);
     let mut stepover_dist = tool.diameter as f64 * params.stepover as f64;
     if stepover_dist < 0.001 { stepover_dist = 0.001; }
-    
-    println!("Applying Tool Radius Offset: -{}", tool_radius);
-    current_shape = current_shape.parallel_offset(-tool_radius, ShapeOffsetOptions::default());
-    
+
+    // Offset direction depends on mode
+    let initial_offset = match mode {
+        PocketMode::ClearInside => -tool_radius,
+        PocketMode::ClearOutside => tool_radius,
+        PocketMode::ContourOnly => -tool_radius,
+    };
+    let step_offset = match mode {
+        PocketMode::ClearInside => -stepover_dist,
+        PocketMode::ClearOutside => stepover_dist,
+        PocketMode::ContourOnly => 0.0, // no further passes
+    };
+
+    println!("Initial offset: {:.3}, step offset: {:.3}", initial_offset, step_offset);
+    current_shape = current_shape.parallel_offset(initial_offset, ShapeOffsetOptions::default());
+
     if current_shape.ccw_plines.is_empty() && current_shape.cw_plines.is_empty() {
         println!("Shape empty after tool radius offset. Tool might be too big for pocket.");
     }
-    
+
     let mut pocket_passes: Vec<Vec<Polyline>> = Vec::new();
     let mut iterations = 0;
-    
-    // Fix: Stepover should be negative to shrink inward
-    let step_offset = -stepover_dist;
-    
+
+    // For ClearOutside, limit expansion to a reasonable bound (stock size or 10x tool dia)
+    let max_outside_passes = if mode == PocketMode::ClearOutside { 50 } else { 100 };
+
     loop {
-        if (current_shape.ccw_plines.is_empty() && current_shape.cw_plines.is_empty()) || iterations >= 100 {
+        if (current_shape.ccw_plines.is_empty() && current_shape.cw_plines.is_empty()) || iterations >= max_outside_passes {
             break;
         }
-        
-        // Collect properties *before* offsetting for the next pass
+
         let mut next_pass = Vec::new();
         for ip in &current_shape.ccw_plines { next_pass.push(ip.polyline.clone()); }
         for ip in &current_shape.cw_plines { next_pass.push(ip.polyline.clone()); }
-        
+
         if next_pass.is_empty() { break; }
-        
+
         println!("Pass {}: {} contours", iterations, next_pass.len());
 
-        // Shortest Path Linking
+        // Shortest path linking
         let mut remaining = next_pass;
         let mut ordered_pass = Vec::new();
         let mut current_head = if let Some(last_pass) = pocket_passes.last() {
@@ -262,15 +425,16 @@ pub fn generate_pocket(
                  ordered_pass.push(p);
              } else { break; }
         }
-        
+
         pocket_passes.push(ordered_pass);
-        
-        // Offset for next pass
-        current_shape = current_shape.parallel_offset(step_offset, ShapeOffsetOptions::default()); 
+
+        if mode == PocketMode::ContourOnly { break; }
+
+        current_shape = current_shape.parallel_offset(step_offset, ShapeOffsetOptions::default());
         iterations += 1;
     }
-    
-    println!("Total Pocket Passes (Layers): {}", pocket_passes.len());
+
+    println!("Total Pocket Passes: {}", pocket_passes.len());
     
     let total_depth = (start_z - end_z).abs();
     let depth_cut = params.depth_of_cut.abs();
@@ -281,52 +445,122 @@ pub fn generate_pocket(
     println!("Generating {} z-passes", (total_depth / depth_cut).ceil() as i32);
     
     let num_passes = (total_depth / depth_cut).ceil() as i32;
-    let safe_rapid_z = start_z + 5.0; 
-    let mut cursor = vec3(0.0, 0.0, safe_rapid_z); 
-    
+    let safe_rapid_z = start_z + 5.0;
+    let mut cursor = vec3(0.0, 0.0, safe_rapid_z);
+
+    let skim_clearance = 0.5_f32;
+    let mut prev_z = start_z;
+
     for i in 1..=num_passes {
         let z = start_z - (i as f32 * depth_cut).min(total_depth);
-        
+        let skim_z = z + skim_clearance;
+        let mut first_contour_in_level = true;
+
         for pass_layer in &pocket_passes {
             for poly in pass_layer {
                 let count = poly.vertex_count();
                 if count < 2 { continue; }
-                
+
                 let mut poly_pts = Vec::new();
                 for j in 0..count {
                      let v = poly.at(j).pos();
-                     poly_pts.push(vec3(v.x as f32, v.y as f32, z));
+                     let p3d = unproject_from_face(v.x, v.y, u_axis, v_axis, origin);
+                     poly_pts.push(vec3(p3d.x, p3d.y, z));
                 }
                 if poly.is_closed() {
                      let v0 = poly.at(0).pos();
-                     poly_pts.push(vec3(v0.x as f32, v0.y as f32, z));
+                     let p3d = unproject_from_face(v0.x, v0.y, u_axis, v_axis, origin);
+                     poly_pts.push(vec3(p3d.x, p3d.y, z));
                 }
                 if poly_pts.is_empty() { continue; }
 
                 let start_pt = poly_pts[0];
-                let start_rapid_pt = vec3(start_pt.x, start_pt.y, safe_rapid_z);
-                
-                if (cursor - start_rapid_pt).magnitude() > 0.001 {
-                     moves.push(ToolpathMove { from: cursor, to: start_rapid_pt, is_rapid: true });
-                     cursor = start_rapid_pt;
+
+                if first_contour_in_level {
+                    match entry {
+                        EntryStrategy::Plunge => {
+                            let rapid_pt = vec3(start_pt.x, start_pt.y, safe_rapid_z);
+                            if (cursor - rapid_pt).magnitude() > 0.001 {
+                                moves.push(ToolpathMove { from: cursor, to: rapid_pt, is_rapid: true });
+                                cursor = rapid_pt;
+                            }
+                            let plunge_pt = vec3(start_pt.x, start_pt.y, z);
+                            moves.push(ToolpathMove { from: cursor, to: plunge_pt, is_rapid: false });
+                            cursor = plunge_pt;
+                        }
+                        EntryStrategy::Helix => {
+                            let helix_radius = tool.diameter * 0.375;
+                            let approach_pt = vec3(start_pt.x + helix_radius, start_pt.y, safe_rapid_z);
+                            if (cursor - approach_pt).magnitude() > 0.001 {
+                                moves.push(ToolpathMove { from: cursor, to: approach_pt, is_rapid: true });
+                                cursor = approach_pt;
+                            }
+                            let helix_top = vec3(start_pt.x + helix_radius, start_pt.y, prev_z);
+                            moves.push(ToolpathMove { from: cursor, to: helix_top, is_rapid: true });
+                            cursor = helix_top;
+
+                            let (helix_moves, helix_end) = generate_helix_entry(
+                                start_pt, prev_z, z, tool, ramp_angle,
+                            );
+                            for m in &helix_moves {
+                                moves.push(*m);
+                            }
+                            cursor = helix_end;
+
+                            if (cursor - start_pt).magnitude() > 0.01 {
+                                moves.push(ToolpathMove { from: cursor, to: start_pt, is_rapid: false });
+                                cursor = start_pt;
+                            }
+                        }
+                        EntryStrategy::Ramp => {
+                            let rapid_pt = vec3(start_pt.x, start_pt.y, safe_rapid_z);
+                            if (cursor - rapid_pt).magnitude() > 0.001 {
+                                moves.push(ToolpathMove { from: cursor, to: rapid_pt, is_rapid: true });
+                                cursor = rapid_pt;
+                            }
+                            let ramp_top = vec3(start_pt.x, start_pt.y, prev_z);
+                            moves.push(ToolpathMove { from: cursor, to: ramp_top, is_rapid: true });
+                            cursor = ramp_top;
+
+                            let ramp_toward = if poly_pts.len() > 1 { poly_pts[1] } else { start_pt };
+                            let (ramp_moves, ramp_end) = generate_ramp_entry(
+                                start_pt, ramp_toward, prev_z, z, ramp_angle,
+                            );
+                            for m in &ramp_moves {
+                                moves.push(*m);
+                            }
+                            cursor = ramp_end;
+
+                            if (cursor - start_pt).magnitude() > 0.01 {
+                                moves.push(ToolpathMove { from: cursor, to: start_pt, is_rapid: false });
+                                cursor = start_pt;
+                            }
+                        }
+                    }
+                    first_contour_in_level = false;
+                } else {
+                    let lift_pt = vec3(cursor.x, cursor.y, skim_z);
+                    moves.push(ToolpathMove { from: cursor, to: lift_pt, is_rapid: false });
+                    let traverse_pt = vec3(start_pt.x, start_pt.y, skim_z);
+                    moves.push(ToolpathMove { from: lift_pt, to: traverse_pt, is_rapid: false });
+                    let drop_pt = vec3(start_pt.x, start_pt.y, z);
+                    moves.push(ToolpathMove { from: traverse_pt, to: drop_pt, is_rapid: false });
+                    cursor = drop_pt;
                 }
-                
-                let plunge_bottom = vec3(start_pt.x, start_pt.y, z);
-                moves.push(ToolpathMove { from: cursor, to: plunge_bottom, is_rapid: false });
-                cursor = plunge_bottom;
-                
-                for next_pt in poly_pts.iter().skip(1) { 
+
+                for next_pt in poly_pts.iter().skip(1) {
                     moves.push(ToolpathMove { from: cursor, to: *next_pt, is_rapid: false });
                     cursor = *next_pt;
                 }
-                
-                let retract_pt = vec3(cursor.x, cursor.y, safe_rapid_z);
-                moves.push(ToolpathMove { from: cursor, to: retract_pt, is_rapid: true });
-                cursor = retract_pt;
             }
         }
+
+        let retract_pt = vec3(cursor.x, cursor.y, safe_rapid_z);
+        moves.push(ToolpathMove { from: cursor, to: retract_pt, is_rapid: true });
+        cursor = retract_pt;
+        prev_z = z;
     }
-    
+
     moves
 }
 
@@ -339,14 +573,23 @@ pub fn generate_contour(
     end_z: f32,
     filter_tolerance: f32,
     smoothing_tolerance: f32,
+    face_normal: Option<Vec3>,
+    entry: EntryStrategy,
+    ramp_angle: f32,
 ) -> Vec<ToolpathMove> {
     let mut moves = Vec::new();
+
+    let normal = face_normal.unwrap_or(vec3(0.0, 0.0, 1.0));
+    let (u_axis, v_axis, origin) = face_frame(normal, loops);
 
     let mut pattern_contours = Vec::new();
     for loop_pts in loops {
          if loop_pts.len() < 3 { continue; }
          let mut poly = Polyline::new();
-         for p in loop_pts { poly.add_vertex(PlineVertex::new(p.x as f64, p.y as f64, 0.0)); }
+         for p in loop_pts {
+             let (px, py) = project_to_face(*p, u_axis, v_axis, origin);
+             poly.add_vertex(PlineVertex::new(px, py, 0.0));
+         }
          poly.set_is_closed(true);
          pattern_contours.push(poly);
     }
@@ -404,7 +647,8 @@ pub fn generate_contour(
         let mut loop_pts = Vec::new();
         for j in 0..count {
             let v = l.at(j);
-            loop_pts.push(vec3(v.x as f32, v.y as f32, 0.0));
+            let p3d = unproject_from_face(v.x, v.y, u_axis, v_axis, origin);
+            loop_pts.push(p3d);
         }
         smoothed_loops.push(smooth_path(&loop_pts, 2, true));
     }
@@ -417,32 +661,82 @@ pub fn generate_contour(
 
     for loop_pts in &smoothed_loops {
         if loop_pts.len() < 3 { continue; }
-        // Filter tiny loops omitted for brevity
-        
+
         let first = loop_pts[0];
-        let start_rapid_pt = vec3(first.x, first.y, safe_rapid_z);
-        
-        if (cursor - start_rapid_pt).magnitude() > 0.001 {
-             moves.push(ToolpathMove { from: cursor, to: start_rapid_pt, is_rapid: true });
-             cursor = start_rapid_pt;
-        }
-        
+        let second = if loop_pts.len() > 1 { loop_pts[1] } else { first };
+        let mut prev_z = start_z;
+
         for i in 1..=num_passes {
             let mut z = start_z - (i as f32) * depth_cut;
             if z < end_z { z = end_z; }
-            
-            let plunge_bottom = vec3(first.x, first.y, z);
-            moves.push(ToolpathMove { from: cursor, to: plunge_bottom, is_rapid: false });
-            cursor = plunge_bottom;
-            
+
+            match entry {
+                EntryStrategy::Plunge => {
+                    let rapid_pt = vec3(first.x, first.y, safe_rapid_z);
+                    if (cursor - rapid_pt).magnitude() > 0.001 {
+                        moves.push(ToolpathMove { from: cursor, to: rapid_pt, is_rapid: true });
+                        cursor = rapid_pt;
+                    }
+                    let plunge_pt = vec3(first.x, first.y, z);
+                    moves.push(ToolpathMove { from: cursor, to: plunge_pt, is_rapid: false });
+                    cursor = plunge_pt;
+                }
+                EntryStrategy::Ramp => {
+                    let rapid_pt = vec3(first.x, first.y, safe_rapid_z);
+                    if (cursor - rapid_pt).magnitude() > 0.001 {
+                        moves.push(ToolpathMove { from: cursor, to: rapid_pt, is_rapid: true });
+                        cursor = rapid_pt;
+                    }
+                    let ramp_top = vec3(first.x, first.y, prev_z);
+                    moves.push(ToolpathMove { from: cursor, to: ramp_top, is_rapid: true });
+                    cursor = ramp_top;
+
+                    let (ramp_moves, ramp_end) = generate_ramp_entry(
+                        first, second, prev_z, z, ramp_angle,
+                    );
+                    for m in &ramp_moves { moves.push(*m); }
+                    cursor = ramp_end;
+
+                    let start_cut = vec3(first.x, first.y, z);
+                    if (cursor - start_cut).magnitude() > 0.01 {
+                        moves.push(ToolpathMove { from: cursor, to: start_cut, is_rapid: false });
+                        cursor = start_cut;
+                    }
+                }
+                EntryStrategy::Helix => {
+                    let helix_radius = tool.diameter * 0.375;
+                    let approach_pt = vec3(first.x + helix_radius, first.y, safe_rapid_z);
+                    if (cursor - approach_pt).magnitude() > 0.001 {
+                        moves.push(ToolpathMove { from: cursor, to: approach_pt, is_rapid: true });
+                        cursor = approach_pt;
+                    }
+                    let helix_top = vec3(first.x + helix_radius, first.y, prev_z);
+                    moves.push(ToolpathMove { from: cursor, to: helix_top, is_rapid: true });
+                    cursor = helix_top;
+
+                    let (helix_moves, helix_end) = generate_helix_entry(
+                        first, prev_z, z, tool, ramp_angle,
+                    );
+                    for m in &helix_moves { moves.push(*m); }
+                    cursor = helix_end;
+
+                    let start_cut = vec3(first.x, first.y, z);
+                    if (cursor - start_cut).magnitude() > 0.01 {
+                        moves.push(ToolpathMove { from: cursor, to: start_cut, is_rapid: false });
+                        cursor = start_cut;
+                    }
+                }
+            }
+
             for v in loop_pts {
                 moves.push(ToolpathMove { from: cursor, to: vec3(v.x, v.y, z), is_rapid: false });
                 cursor = vec3(v.x, v.y, z);
             }
-            moves.push(ToolpathMove { from: cursor, to: vec3(first.x, first.y, z), is_rapid: false }); // Close
+            moves.push(ToolpathMove { from: cursor, to: vec3(first.x, first.y, z), is_rapid: false });
             cursor = vec3(first.x, first.y, z);
+            prev_z = z;
         }
-        
+
         let retract_pt = vec3(first.x, first.y, safe_rapid_z);
         moves.push(ToolpathMove { from: cursor, to: retract_pt, is_rapid: true });
         cursor = retract_pt;
@@ -452,15 +746,19 @@ pub fn generate_contour(
 }
 
 pub fn generate_adaptive(
-    boundary_loops: &Vec<Vec<Vec3>>, // Multi-loop support
+    boundary_loops: &Vec<Vec<Vec3>>,
     tool: &Tool,
     params: &CuttingParameters,
     start_z: f32,
     end_z: f32,
     filter_tolerance: f32,
     smoothing_tolerance: f32,
+    face_normal: Option<Vec3>,
+    mode: PocketMode,
+    entry: EntryStrategy,
+    ramp_angle: f32,
 ) -> Vec<ToolpathMove> {
-    generate_pocket(boundary_loops, tool, params, start_z, end_z, filter_tolerance, smoothing_tolerance)
+    generate_pocket(boundary_loops, tool, params, start_z, end_z, filter_tolerance, smoothing_tolerance, face_normal, mode, entry, ramp_angle)
 }
 
 

@@ -6,7 +6,7 @@ use crate::loader;
 use crate::camera_control::SolidWorksControl;
 use crate::cam_geometry::Face;
 use crate::topology::MeshTopology;
-use crate::toolpath::{Tool, CuttingParameters, ToolpathStrategy, ContourSide, ToolpathMove};
+use crate::toolpath::{Tool, CuttingParameters, ToolpathStrategy, ContourSide, PocketMode, EntryStrategy, ToolpathMove};
 
 #[derive(PartialEq, Clone, Copy, Debug)]
 pub enum SelectionMode {
@@ -65,7 +65,10 @@ struct Scene {
     cam_start_z: f32,
     cam_end_z: f32,
     contour_side: ContourSide,
-    
+    pocket_mode: PocketMode,
+    entry_strategy: EntryStrategy,
+    ramp_angle: f32,
+
     // Workflow
     loaded_filename: String,
 }
@@ -145,7 +148,10 @@ impl Scene {
             cam_start_z: 10.0,
             cam_end_z: 0.0,
             contour_side: ContourSide::Outside,
-            
+            pocket_mode: PocketMode::ClearInside,
+            entry_strategy: EntryStrategy::Helix,
+            ramp_angle: 3.0,
+
             filter_tolerance: 0.05,
             smoothing_tolerance: 0.0, // Default smoothing
             loaded_filename: "model".to_string(),
@@ -1037,13 +1043,11 @@ fn create_stock_material(context: &Context) -> PhysicalMaterial {
 }
 
 fn create_colored_path_mesh(moves: &[ToolpathMove]) -> CpuMesh {
-    println!("Creating mesh for {} moves", moves.len());
     let mut positions = Vec::new();
-    let mut colors = Vec::new(); // Vertex colors
-    let mut indices = Vec::new(); // For triangles
-    
-    let radius = 0.15; // Increased from 0.05
-    let mut base_idx = 0;
+    let mut normals = Vec::new();
+    let mut colors = Vec::new();
+
+    let radius = 0.15;
 
     for mov in moves {
         let start = mov.from;
@@ -1052,72 +1056,48 @@ fn create_colored_path_mesh(moves: &[ToolpathMove]) -> CpuMesh {
         let len = diff.magnitude();
         if len < 0.001 { continue; }
         let dir = diff / len;
-        
-        // Color
+
         let color = if mov.is_rapid {
-            Srgba::new(255, 0, 0, 255) // Red Opaque
+            Srgba::new(255, 0, 0, 255)
         } else {
-            Srgba::new(255, 255, 0, 255) // Yellow
+            Srgba::new(255, 255, 0, 255)
         };
-        
-        // Frame
+
         let up = if dir.z.abs() > 0.9 { vec3(1.0, 0.0, 0.0) } else { vec3(0.0, 0.0, 1.0) };
         let right = dir.cross(up).normalize();
         let up_perp = right.cross(dir).normalize();
-        
-        // 3 sides (Prism)
+
+        let mut edge_verts = Vec::with_capacity(6);
         for i in 0..3 {
             let angle = (i as f32) * std::f32::consts::PI * 2.0 / 3.0;
             let offset = right * angle.cos() + up_perp * angle.sin();
-            let p1 = start + offset * radius;
-            let p2 = end + offset * radius;
-            
-            positions.push(p1);
-            positions.push(p2);
-            colors.push(color);
-            colors.push(color);
+            edge_verts.push(start + offset * radius);
+            edge_verts.push(end + offset * radius);
         }
-        
-        // Indices: 3 quads -> 6 triangles
-        // Vertices added in order:
-        // i=0: v0(start), v1(end)
-        // i=1: v2(start), v3(end)
-        // i=2: v4(start), v5(end)
-        
-        // Sides connecting edges:
-        // Edge 0 (0,1) to Edge 1 (2,3)
-        // Edge 1 (2,3) to Edge 2 (4,5)
-        // Edge 2 (4,5) to Edge 0 (0,1)
-        
-        let sides = [(0,1,2,3), (2,3,4,5), (4,5,0,1)];
-        
+
+        let sides = [(0usize, 1, 2, 3), (2, 3, 4, 5), (4, 5, 0, 1)];
         for (s1, e1, s2, e2) in sides {
-            let v_s1 = base_idx + s1;
-            let v_e1 = base_idx + e1;
-            let v_s2 = base_idx + s2;
-            let v_e2 = base_idx + e2;
-            
-            // Quad: s1 -> e1 -> e2 -> s2
-            // Tri 1: s1, e1, e2
-            indices.push(v_s1 as u32);
-            indices.push(v_e1 as u32);
-            indices.push(v_e2 as u32);
-            
-            // Tri 2: s1, e2, s2
-            indices.push(v_s1 as u32);
-            indices.push(v_e2 as u32);
-            indices.push(v_s2 as u32);
+            let vs1 = edge_verts[s1];
+            let ve1 = edge_verts[e1];
+            let vs2 = edge_verts[s2];
+            let ve2 = edge_verts[e2];
+
+            let n = (ve1 - vs1).cross(ve2 - vs1).normalize();
+
+            positions.push(vs1); normals.push(n); colors.push(color);
+            positions.push(ve1); normals.push(n); colors.push(color);
+            positions.push(ve2); normals.push(n); colors.push(color);
+
+            positions.push(vs1); normals.push(n); colors.push(color);
+            positions.push(ve2); normals.push(n); colors.push(color);
+            positions.push(vs2); normals.push(n); colors.push(color);
         }
-        
-        base_idx += 6;
     }
-    
-    println!("Mesh Stats: {} verts, {} indices", positions.len(), indices.len());
-    
+
     CpuMesh {
         positions: Positions::F32(positions),
+        normals: Some(normals),
         colors: Some(colors),
-        indices: Indices::U32(indices),
         ..Default::default()
     }
 }
@@ -1327,10 +1307,19 @@ impl eframe::App for Viewer {
             ui.heading("Selection Debug");
             if let Ok(scene) = self.scene.lock() {
                 ui.label(&scene.0.debug_info);
-                
+
                 if let Some(idx) = scene.0.selected_model_index {
                     ui.label(format!("Selected Model: {}", idx));
                     ui.label(format!("Selected Tris: {}", scene.0.selected_triangle_indices.len()));
+                    if let Some(face) = &scene.0.selected_face {
+                        let n = face.normal;
+                        ui.label(format!("Face Normal: ({:.2}, {:.2}, {:.2})", n.x, n.y, n.z));
+                        let angle_from_z = n.dot(vec3(0.0, 0.0, 1.0)).abs();
+                        if angle_from_z < 0.3 {
+                            ui.colored_label(egui::Color32::YELLOW, "Warning: Face is nearly vertical");
+                        }
+                        ui.label(format!("Boundary Loops: {}", face.boundary_loops.len()));
+                    }
                 } else {
                     ui.label("No Selection");
                 }
@@ -1439,16 +1428,28 @@ impl eframe::App for Viewer {
                              ui.radio_value(&mut scene.0.contour_side, ContourSide::Outside, "Outside");
                          });
                      }
+
+                     if scene.0.strategy == ToolpathStrategy::Pocketing || scene.0.strategy == ToolpathStrategy::Adaptive {
+                         ui.label("Pocket Mode:");
+                         ui.radio_value(&mut scene.0.pocket_mode, PocketMode::ClearInside, "Clear Inside");
+                         ui.radio_value(&mut scene.0.pocket_mode, PocketMode::ClearOutside, "Clear Outside");
+                         ui.radio_value(&mut scene.0.pocket_mode, PocketMode::ContourOnly, "Contour Only");
+                     }
+
+                     ui.separator();
+                     ui.label("Entry Strategy:");
+                     ui.radio_value(&mut scene.0.entry_strategy, EntryStrategy::Helix, "Helix");
+                     ui.radio_value(&mut scene.0.entry_strategy, EntryStrategy::Ramp, "Ramp");
+                     ui.radio_value(&mut scene.0.entry_strategy, EntryStrategy::Plunge, "Plunge (Direct)");
+                     ui.add(egui::Slider::new(&mut scene.0.ramp_angle, 0.5..=15.0).text("Ramp Angle (deg)"));
                         
                      if ui.button("Generate Toolpath").clicked() {
                         let mut moves = Vec::new();
-                        
-                        // Helper to get loops based on Selection Mode
+
                         let get_target_loops = |scene: &Scene| -> Vec<Vec<Vec3>> {
                             if let Some(loop_pts) = &scene.selected_loop {
                                 vec![loop_pts.clone()]
                             } else if let Some(face) = &scene.selected_face {
-                                // Face mode: Get all loops
                                 if let Some(model_idx) = scene.selected_model_index {
                                      if let Some(cpu_mesh) = scene.cpu_models.get(model_idx) {
                                          if let Some(topo) = scene.topology.get(model_idx) {
@@ -1461,7 +1462,9 @@ impl eframe::App for Viewer {
                                 Vec::new()
                             }
                         };
-                        
+
+                        let face_normal = scene.0.selected_face.as_ref().map(|f| f.normal);
+
                         match scene.0.strategy {
                             ToolpathStrategy::Facing => {
                                 if let Some(stock) = scene.0.stock_aabb {
@@ -1472,13 +1475,17 @@ impl eframe::App for Viewer {
                                 let loops = get_target_loops(&scene.0);
                                 if !loops.is_empty() {
                                      moves = crate::toolpath::generate_pocket(
-                                         &loops, 
-                                         &scene.0.tool, 
+                                         &loops,
+                                         &scene.0.tool,
                                          &scene.0.cut_params,
                                          scene.0.cam_start_z,
                                          scene.0.cam_end_z,
                                          scene.0.filter_tolerance,
-                                         scene.0.smoothing_tolerance
+                                         scene.0.smoothing_tolerance,
+                                         face_normal,
+                                         scene.0.pocket_mode,
+                                         scene.0.entry_strategy,
+                                         scene.0.ramp_angle,
                                      );
                                 } else {
                                     println!("Please select a face or loop for Pocketing");
@@ -1487,26 +1494,33 @@ impl eframe::App for Viewer {
                             ToolpathStrategy::Contour => {
                                 let loops = get_target_loops(&scene.0);
                                 moves = crate::toolpath::generate_contour(
-                                    &loops, 
-                                    &scene.0.tool, 
-                                    &scene.0.cut_params, 
+                                    &loops,
+                                    &scene.0.tool,
+                                    &scene.0.cut_params,
                                     scene.0.contour_side,
                                     scene.0.cam_start_z,
                                     scene.0.cam_end_z,
                                     scene.0.filter_tolerance,
-                                    scene.0.smoothing_tolerance
+                                    scene.0.smoothing_tolerance,
+                                    face_normal,
+                                    scene.0.entry_strategy,
+                                    scene.0.ramp_angle,
                                 );
                             },
                             ToolpathStrategy::Adaptive => {
                                 let loops = get_target_loops(&scene.0);
                                 moves = crate::toolpath::generate_adaptive(
-                                    &loops, 
-                                    &scene.0.tool, 
+                                    &loops,
+                                    &scene.0.tool,
                                     &scene.0.cut_params,
                                     scene.0.cam_start_z,
                                     scene.0.cam_end_z,
                                     scene.0.filter_tolerance,
-                                    scene.0.smoothing_tolerance
+                                    scene.0.smoothing_tolerance,
+                                    face_normal,
+                                    scene.0.pocket_mode,
+                                    scene.0.entry_strategy,
+                                    scene.0.ramp_angle,
                                 );
                             },
                         }
