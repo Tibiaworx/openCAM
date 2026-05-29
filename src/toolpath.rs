@@ -23,11 +23,12 @@ impl Default for Tool {
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct CuttingParameters {
-    pub spindle_speed: f32, 
-    pub feed_rate: f32,     
-    pub plunge_rate: f32,  
-    pub stepover: f32,      
-    pub depth_of_cut: f32, 
+    pub spindle_speed: f32,
+    pub feed_rate: f32,
+    pub plunge_rate: f32,
+    pub entry_feed_rate: f32,
+    pub stepover: f32,
+    pub depth_of_cut: f32,
 }
 
 impl Default for CuttingParameters {
@@ -36,7 +37,8 @@ impl Default for CuttingParameters {
             spindle_speed: 10000.0,
             feed_rate: 1000.0,
             plunge_rate: 300.0,
-            stepover: 0.4, 
+            entry_feed_rate: 500.0,
+            stepover: 0.4,
             depth_of_cut: 1.0,
         }
     }
@@ -75,6 +77,7 @@ pub struct ToolpathMove {
     pub from: Vec3,
     pub to: Vec3,
     pub is_rapid: bool,
+    pub is_entry: bool,
 }
 
 // Chaikin's Algorithm for Corner Cutting (Smoothing)
@@ -211,13 +214,13 @@ fn generate_helix_entry(
         let x = center.x + helix_radius * angle.cos();
         let y = center.y + helix_radius * angle.sin();
         let pt = vec3(x, y, z);
-        moves.push(ToolpathMove { from: cursor, to: pt, is_rapid: false });
+        moves.push(ToolpathMove { from: cursor, to: pt, is_rapid: false, is_entry: true });
         cursor = pt;
     }
 
     let final_pt = vec3(center.x + helix_radius, center.y, to_z);
     if (cursor - final_pt).magnitude() > 0.01 {
-        moves.push(ToolpathMove { from: cursor, to: final_pt, is_rapid: false });
+        moves.push(ToolpathMove { from: cursor, to: final_pt, is_rapid: false, is_entry: true });
         cursor = final_pt;
     }
 
@@ -242,7 +245,7 @@ fn generate_ramp_entry(
     let seg_len = dir.magnitude();
     if seg_len < 0.01 {
         let pt = vec3(start_pt.x, start_pt.y, to_z);
-        moves.push(ToolpathMove { from: vec3(start_pt.x, start_pt.y, from_z), to: pt, is_rapid: false });
+        moves.push(ToolpathMove { from: vec3(start_pt.x, start_pt.y, from_z), to: pt, is_rapid: false, is_entry: true });
         return (moves, pt);
     }
     let dir_n = dir / seg_len;
@@ -257,7 +260,7 @@ fn generate_ramp_entry(
     while current_z > to_z + 0.001 {
         let next_z = (current_z - z_per_pass).max(to_z);
         let fwd = vec3(end_xy.x, end_xy.y, next_z);
-        moves.push(ToolpathMove { from: cursor, to: fwd, is_rapid: false });
+        moves.push(ToolpathMove { from: cursor, to: fwd, is_rapid: false, is_entry: true });
         cursor = fwd;
         current_z = next_z;
 
@@ -265,7 +268,7 @@ fn generate_ramp_entry(
 
         let next_z2 = (current_z - z_per_pass).max(to_z);
         let ret = vec3(start_pt.x, start_pt.y, next_z2);
-        moves.push(ToolpathMove { from: cursor, to: ret, is_rapid: false });
+        moves.push(ToolpathMove { from: cursor, to: ret, is_rapid: false, is_entry: true });
         cursor = ret;
         current_z = next_z2;
     }
@@ -490,22 +493,22 @@ pub fn generate_pocket(
                             EntryStrategy::Plunge => {
                                 let rapid_pt = vec3(start_pt.x, start_pt.y, safe_rapid_z);
                                 if (cursor - rapid_pt).magnitude() > 0.001 {
-                                    moves.push(ToolpathMove { from: cursor, to: rapid_pt, is_rapid: true });
+                                    moves.push(ToolpathMove { from: cursor, to: rapid_pt, is_rapid: true, is_entry: false });
                                     cursor = rapid_pt;
                                 }
                                 let plunge_pt = vec3(start_pt.x, start_pt.y, z);
-                                moves.push(ToolpathMove { from: cursor, to: plunge_pt, is_rapid: false });
+                                moves.push(ToolpathMove { from: cursor, to: plunge_pt, is_rapid: false, is_entry: true });
                                 cursor = plunge_pt;
                             }
                             EntryStrategy::Helix => {
                                 let helix_radius = tool.diameter * 0.375;
                                 let approach_pt = vec3(start_pt.x + helix_radius, start_pt.y, safe_rapid_z);
                                 if (cursor - approach_pt).magnitude() > 0.001 {
-                                    moves.push(ToolpathMove { from: cursor, to: approach_pt, is_rapid: true });
+                                    moves.push(ToolpathMove { from: cursor, to: approach_pt, is_rapid: true, is_entry: false });
                                     cursor = approach_pt;
                                 }
                                 let helix_top = vec3(start_pt.x + helix_radius, start_pt.y, prev_z);
-                                moves.push(ToolpathMove { from: cursor, to: helix_top, is_rapid: true });
+                                moves.push(ToolpathMove { from: cursor, to: helix_top, is_rapid: true, is_entry: false });
                                 cursor = helix_top;
 
                                 let (helix_moves, helix_end) = generate_helix_entry(
@@ -517,18 +520,18 @@ pub fn generate_pocket(
                                 cursor = helix_end;
 
                                 if (cursor - start_pt).magnitude() > 0.01 {
-                                    moves.push(ToolpathMove { from: cursor, to: start_pt, is_rapid: false });
+                                    moves.push(ToolpathMove { from: cursor, to: start_pt, is_rapid: false, is_entry: false });
                                     cursor = start_pt;
                                 }
                             }
                             EntryStrategy::Ramp => {
                                 let rapid_pt = vec3(start_pt.x, start_pt.y, safe_rapid_z);
                                 if (cursor - rapid_pt).magnitude() > 0.001 {
-                                    moves.push(ToolpathMove { from: cursor, to: rapid_pt, is_rapid: true });
+                                    moves.push(ToolpathMove { from: cursor, to: rapid_pt, is_rapid: true, is_entry: false });
                                     cursor = rapid_pt;
                                 }
                                 let ramp_top = vec3(start_pt.x, start_pt.y, prev_z);
-                                moves.push(ToolpathMove { from: cursor, to: ramp_top, is_rapid: true });
+                                moves.push(ToolpathMove { from: cursor, to: ramp_top, is_rapid: true, is_entry: false });
                                 cursor = ramp_top;
 
                                 let ramp_toward = if poly_pts.len() > 1 { poly_pts[1] } else { start_pt };
@@ -541,7 +544,7 @@ pub fn generate_pocket(
                                 cursor = ramp_end;
 
                                 if (cursor - start_pt).magnitude() > 0.01 {
-                                    moves.push(ToolpathMove { from: cursor, to: start_pt, is_rapid: false });
+                                    moves.push(ToolpathMove { from: cursor, to: start_pt, is_rapid: false, is_entry: false });
                                     cursor = start_pt;
                                 }
                             }
@@ -549,23 +552,23 @@ pub fn generate_pocket(
                         first_contour_in_level = false;
                     } else {
                         let lift_pt = vec3(cursor.x, cursor.y, skim_z);
-                        moves.push(ToolpathMove { from: cursor, to: lift_pt, is_rapid: false });
+                        moves.push(ToolpathMove { from: cursor, to: lift_pt, is_rapid: false, is_entry: false });
                         let traverse_pt = vec3(start_pt.x, start_pt.y, skim_z);
-                        moves.push(ToolpathMove { from: lift_pt, to: traverse_pt, is_rapid: false });
+                        moves.push(ToolpathMove { from: lift_pt, to: traverse_pt, is_rapid: false, is_entry: false });
                         let drop_pt = vec3(start_pt.x, start_pt.y, z);
-                        moves.push(ToolpathMove { from: traverse_pt, to: drop_pt, is_rapid: false });
+                        moves.push(ToolpathMove { from: traverse_pt, to: drop_pt, is_rapid: false, is_entry: false });
                         cursor = drop_pt;
                     }
 
                     for next_pt in poly_pts.iter().skip(1) {
-                        moves.push(ToolpathMove { from: cursor, to: *next_pt, is_rapid: false });
+                        moves.push(ToolpathMove { from: cursor, to: *next_pt, is_rapid: false, is_entry: false });
                         cursor = *next_pt;
                     }
                 }
             }
 
             let retract_pt = vec3(cursor.x, cursor.y, safe_rapid_z);
-            moves.push(ToolpathMove { from: cursor, to: retract_pt, is_rapid: true });
+            moves.push(ToolpathMove { from: cursor, to: retract_pt, is_rapid: true, is_entry: false });
             cursor = retract_pt;
             prev_z = z;
         }
@@ -625,20 +628,20 @@ pub fn generate_pocket(
                     let start_pt = poly_pts[0];
                     let rapid_pt = vec3(start_pt.x, start_pt.y, safe_rapid_z);
                     if (cursor - rapid_pt).magnitude() > 0.001 {
-                        moves.push(ToolpathMove { from: cursor, to: rapid_pt, is_rapid: true });
+                        moves.push(ToolpathMove { from: cursor, to: rapid_pt, is_rapid: true, is_entry: false });
                         cursor = rapid_pt;
                     }
                     let plunge_pt = vec3(start_pt.x, start_pt.y, wz);
-                    moves.push(ToolpathMove { from: cursor, to: plunge_pt, is_rapid: false });
+                    moves.push(ToolpathMove { from: cursor, to: plunge_pt, is_rapid: false, is_entry: false });
                     cursor = plunge_pt;
 
                     for next_pt in poly_pts.iter().skip(1) {
-                        moves.push(ToolpathMove { from: cursor, to: *next_pt, is_rapid: false });
+                        moves.push(ToolpathMove { from: cursor, to: *next_pt, is_rapid: false, is_entry: false });
                         cursor = *next_pt;
                     }
 
                     let retract_pt = vec3(cursor.x, cursor.y, safe_rapid_z);
-                    moves.push(ToolpathMove { from: cursor, to: retract_pt, is_rapid: true });
+                    moves.push(ToolpathMove { from: cursor, to: retract_pt, is_rapid: true, is_entry: false });
                     cursor = retract_pt;
                 }
             }
@@ -671,32 +674,32 @@ pub fn generate_pocket(
                         if first_floor {
                             let rapid_pt = vec3(start_pt.x, start_pt.y, safe_rapid_z);
                             if (cursor - rapid_pt).magnitude() > 0.001 {
-                                moves.push(ToolpathMove { from: cursor, to: rapid_pt, is_rapid: true });
+                                moves.push(ToolpathMove { from: cursor, to: rapid_pt, is_rapid: true, is_entry: false });
                                 cursor = rapid_pt;
                             }
                             let plunge_pt = vec3(start_pt.x, start_pt.y, finish_z);
-                            moves.push(ToolpathMove { from: cursor, to: plunge_pt, is_rapid: false });
+                            moves.push(ToolpathMove { from: cursor, to: plunge_pt, is_rapid: false, is_entry: false });
                             cursor = plunge_pt;
                             first_floor = false;
                         } else {
                             let lift_pt = vec3(cursor.x, cursor.y, skim_z);
-                            moves.push(ToolpathMove { from: cursor, to: lift_pt, is_rapid: false });
+                            moves.push(ToolpathMove { from: cursor, to: lift_pt, is_rapid: false, is_entry: false });
                             let traverse_pt = vec3(start_pt.x, start_pt.y, skim_z);
-                            moves.push(ToolpathMove { from: lift_pt, to: traverse_pt, is_rapid: false });
+                            moves.push(ToolpathMove { from: lift_pt, to: traverse_pt, is_rapid: false, is_entry: false });
                             let drop_pt = vec3(start_pt.x, start_pt.y, finish_z);
-                            moves.push(ToolpathMove { from: traverse_pt, to: drop_pt, is_rapid: false });
+                            moves.push(ToolpathMove { from: traverse_pt, to: drop_pt, is_rapid: false, is_entry: false });
                             cursor = drop_pt;
                         }
 
                         for next_pt in poly_pts.iter().skip(1) {
-                            moves.push(ToolpathMove { from: cursor, to: *next_pt, is_rapid: false });
+                            moves.push(ToolpathMove { from: cursor, to: *next_pt, is_rapid: false, is_entry: false });
                             cursor = *next_pt;
                         }
                     }
                 }
 
                 let retract_pt = vec3(cursor.x, cursor.y, safe_rapid_z);
-                moves.push(ToolpathMove { from: cursor, to: retract_pt, is_rapid: true });
+                moves.push(ToolpathMove { from: cursor, to: retract_pt, is_rapid: true, is_entry: false });
                 cursor = retract_pt;
             }
         }
@@ -840,21 +843,21 @@ pub fn generate_contour(
                 EntryStrategy::Plunge => {
                     let rapid_pt = vec3(first.x, first.y, safe_rapid_z);
                     if (cursor - rapid_pt).magnitude() > 0.001 {
-                        moves.push(ToolpathMove { from: cursor, to: rapid_pt, is_rapid: true });
+                        moves.push(ToolpathMove { from: cursor, to: rapid_pt, is_rapid: true, is_entry: false });
                         cursor = rapid_pt;
                     }
                     let plunge_pt = vec3(first.x, first.y, z);
-                    moves.push(ToolpathMove { from: cursor, to: plunge_pt, is_rapid: false });
+                    moves.push(ToolpathMove { from: cursor, to: plunge_pt, is_rapid: false, is_entry: true });
                     cursor = plunge_pt;
                 }
                 EntryStrategy::Ramp => {
                     let rapid_pt = vec3(first.x, first.y, safe_rapid_z);
                     if (cursor - rapid_pt).magnitude() > 0.001 {
-                        moves.push(ToolpathMove { from: cursor, to: rapid_pt, is_rapid: true });
+                        moves.push(ToolpathMove { from: cursor, to: rapid_pt, is_rapid: true, is_entry: false });
                         cursor = rapid_pt;
                     }
                     let ramp_top = vec3(first.x, first.y, prev_z);
-                    moves.push(ToolpathMove { from: cursor, to: ramp_top, is_rapid: true });
+                    moves.push(ToolpathMove { from: cursor, to: ramp_top, is_rapid: true, is_entry: false });
                     cursor = ramp_top;
 
                     let (ramp_moves, ramp_end) = generate_ramp_entry(
@@ -865,7 +868,7 @@ pub fn generate_contour(
 
                     let start_cut = vec3(first.x, first.y, z);
                     if (cursor - start_cut).magnitude() > 0.01 {
-                        moves.push(ToolpathMove { from: cursor, to: start_cut, is_rapid: false });
+                        moves.push(ToolpathMove { from: cursor, to: start_cut, is_rapid: false, is_entry: false });
                         cursor = start_cut;
                     }
                 }
@@ -873,11 +876,11 @@ pub fn generate_contour(
                     let helix_radius = tool.diameter * 0.375;
                     let approach_pt = vec3(first.x + helix_radius, first.y, safe_rapid_z);
                     if (cursor - approach_pt).magnitude() > 0.001 {
-                        moves.push(ToolpathMove { from: cursor, to: approach_pt, is_rapid: true });
+                        moves.push(ToolpathMove { from: cursor, to: approach_pt, is_rapid: true, is_entry: false });
                         cursor = approach_pt;
                     }
                     let helix_top = vec3(first.x + helix_radius, first.y, prev_z);
-                    moves.push(ToolpathMove { from: cursor, to: helix_top, is_rapid: true });
+                    moves.push(ToolpathMove { from: cursor, to: helix_top, is_rapid: true, is_entry: false });
                     cursor = helix_top;
 
                     let (helix_moves, helix_end) = generate_helix_entry(
@@ -888,23 +891,23 @@ pub fn generate_contour(
 
                     let start_cut = vec3(first.x, first.y, z);
                     if (cursor - start_cut).magnitude() > 0.01 {
-                        moves.push(ToolpathMove { from: cursor, to: start_cut, is_rapid: false });
+                        moves.push(ToolpathMove { from: cursor, to: start_cut, is_rapid: false, is_entry: false });
                         cursor = start_cut;
                     }
                 }
             }
 
             for v in loop_pts {
-                moves.push(ToolpathMove { from: cursor, to: vec3(v.x, v.y, z), is_rapid: false });
+                moves.push(ToolpathMove { from: cursor, to: vec3(v.x, v.y, z), is_rapid: false, is_entry: false });
                 cursor = vec3(v.x, v.y, z);
             }
-            moves.push(ToolpathMove { from: cursor, to: vec3(first.x, first.y, z), is_rapid: false });
+            moves.push(ToolpathMove { from: cursor, to: vec3(first.x, first.y, z), is_rapid: false, is_entry: false });
             cursor = vec3(first.x, first.y, z);
             prev_z = z;
         }
 
         let retract_pt = vec3(first.x, first.y, safe_rapid_z);
-        moves.push(ToolpathMove { from: cursor, to: retract_pt, is_rapid: true });
+        moves.push(ToolpathMove { from: cursor, to: retract_pt, is_rapid: true, is_entry: false });
         cursor = retract_pt;
     }
 
@@ -925,23 +928,23 @@ pub fn generate_contour(
 
                 let rapid_pt = vec3(first.x, first.y, safe_rapid_z);
                 if (cursor - rapid_pt).magnitude() > 0.001 {
-                    moves.push(ToolpathMove { from: cursor, to: rapid_pt, is_rapid: true });
+                    moves.push(ToolpathMove { from: cursor, to: rapid_pt, is_rapid: true, is_entry: false });
                     cursor = rapid_pt;
                 }
                 let plunge_pt = vec3(first.x, first.y, fz);
-                moves.push(ToolpathMove { from: cursor, to: plunge_pt, is_rapid: false });
+                moves.push(ToolpathMove { from: cursor, to: plunge_pt, is_rapid: false, is_entry: false });
                 cursor = plunge_pt;
 
                 for v in finish_pts {
-                    moves.push(ToolpathMove { from: cursor, to: vec3(v.x, v.y, fz), is_rapid: false });
+                    moves.push(ToolpathMove { from: cursor, to: vec3(v.x, v.y, fz), is_rapid: false, is_entry: false });
                     cursor = vec3(v.x, v.y, fz);
                 }
-                moves.push(ToolpathMove { from: cursor, to: vec3(first.x, first.y, fz), is_rapid: false });
+                moves.push(ToolpathMove { from: cursor, to: vec3(first.x, first.y, fz), is_rapid: false, is_entry: false });
                 cursor = vec3(first.x, first.y, fz);
             }
 
             let retract_pt = vec3(first.x, first.y, safe_rapid_z);
-            moves.push(ToolpathMove { from: cursor, to: retract_pt, is_rapid: true });
+            moves.push(ToolpathMove { from: cursor, to: retract_pt, is_rapid: true, is_entry: false });
             cursor = retract_pt;
         }
     }
@@ -1011,8 +1014,14 @@ pub fn generate_gcode(
         
         if !mov.is_rapid {
             let is_plunge = dz && !dx && !dy && (target_pos.z < current_pos.z);
-            let target_feed = if is_plunge { params.plunge_rate } else { params.feed_rate };
-            
+            let target_feed = if mov.is_entry {
+                params.entry_feed_rate
+            } else if is_plunge {
+                params.plunge_rate
+            } else {
+                params.feed_rate
+            };
+
             if (target_feed - last_feed).abs() > 0.1 {
                 line.push_str(&format!(" F{:.0}", target_feed));
                 last_feed = target_feed;

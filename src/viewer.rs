@@ -1355,6 +1355,7 @@ impl eframe::App for Viewer {
                         ui.add(egui::DragValue::new(&mut scene.0.cut_params.spindle_speed).speed(100.0).prefix("Speed: ").suffix(" RPM"));
                         ui.add(egui::DragValue::new(&mut scene.0.cut_params.feed_rate).speed(10.0).prefix("Feed: ").suffix(" mm/min"));
                         ui.add(egui::DragValue::new(&mut scene.0.cut_params.plunge_rate).speed(10.0).prefix("Plunge: ").suffix(" mm/min"));
+                        ui.add(egui::DragValue::new(&mut scene.0.cut_params.entry_feed_rate).speed(10.0).prefix("Entry: ").suffix(" mm/min"));
                         ui.add(egui::DragValue::new(&mut scene.0.cut_params.stepover).speed(0.05).prefix("Stepover (0-1): "));
                         ui.add(egui::Slider::new(&mut scene.0.cut_params.depth_of_cut, 0.1..=10.0).text("Depth of Cut"));
                     
