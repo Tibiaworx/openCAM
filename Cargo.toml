@@ -1,0 +1,26 @@
+[package]
+name = "opencam_viewer"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+eframe = "0.27.2"
+three-d = "0.17.0"
+rfd = "0.12.1"
+anyhow = "1.0"
+stl_io = "0.7.0"
+log = "0.4"
+env_logger = "0.10"
+
+# Truck ecosystem for STEP files
+truck-stepio = "0.3"
+truck-modeling = "0.6"
+truck-meshalgo = "0.4"
+truck-topology = "0.6"
+truck-polymesh = "0.6"
+cavalier_contours = "0.7.0"
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
