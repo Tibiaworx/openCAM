@@ -4,6 +4,7 @@ mod camera_control;
 mod topology;
 mod cam_geometry;
 mod toolpath;
+mod tool_library;
 
 use viewer::Viewer;
 

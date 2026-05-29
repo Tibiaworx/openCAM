@@ -6,7 +6,8 @@ use crate::loader;
 use crate::camera_control::SolidWorksControl;
 use crate::cam_geometry::Face;
 use crate::topology::MeshTopology;
-use crate::toolpath::{Tool, CuttingParameters, ToolpathStrategy, ContourSide, PocketMode, EntryStrategy, ToolpathMove};
+use crate::toolpath::{Tool, CuttingParameters, ToolpathStrategy, ContourSide, PocketMode, EntryStrategy, FacingMode, ToolpathMove};
+use crate::tool_library::{ToolLibrary, LibraryTool, ToolType, draw_tool_profile};
 
 #[derive(PartialEq, Clone, Copy, Debug)]
 pub enum SelectionMode {
@@ -65,12 +66,20 @@ struct Scene {
     cam_start_z: f32,
     cam_end_z: f32,
     contour_side: ContourSide,
+    facing_mode: FacingMode,
     pocket_mode: PocketMode,
     entry_strategy: EntryStrategy,
     ramp_angle: f32,
     radial_stock: f32,
     axial_stock: f32,
     finishing_pass: bool,
+
+    // Tool Library
+    tool_library: ToolLibrary,
+    selected_tool_index: Option<usize>,
+    tool_edit_buffer: LibraryTool,
+    show_tool_editor: bool,
+    editing_existing_tool: Option<usize>,
 
     // Workflow
     loaded_filename: String,
@@ -116,6 +125,9 @@ impl Scene {
         );
         let grid_model = Some(Gm::new(Mesh::new(&context, &grid_mesh), grid_mat));
 
+        let lib = ToolLibrary::load_or_default();
+        let initial_tool = lib.tools.first().map(|lt| Tool::from(lt)).unwrap_or_default();
+
         Self {
             context,
             camera,
@@ -137,13 +149,13 @@ impl Scene {
             wcs_mode: WcsMode::TopCenter,
             wcs_origin: vec3(0.0, 0.0, 0.0),
             wcs_model: None,
-            
-            tool: Tool::default(),
+
+            tool: initial_tool,
             cut_params: CuttingParameters::default(),
             strategy: ToolpathStrategy::Pocketing,
             toolpath_model: None,
             last_toolpath_moves: Vec::new(),
-            
+
             selected_face: None,
             selected_loop: None,
             selection_mode: SelectionMode::Face,
@@ -151,6 +163,7 @@ impl Scene {
             cam_start_z: 10.0,
             cam_end_z: 0.0,
             contour_side: ContourSide::Outside,
+            facing_mode: FacingMode::RoughClearing,
             pocket_mode: PocketMode::ClearInside,
             entry_strategy: EntryStrategy::Helix,
             ramp_angle: 3.0,
@@ -160,6 +173,13 @@ impl Scene {
 
             filter_tolerance: 0.05,
             smoothing_tolerance: 0.0, // Default smoothing
+
+            tool_library: lib,
+            selected_tool_index: Some(0),
+            tool_edit_buffer: LibraryTool::default(),
+            show_tool_editor: false,
+            editing_existing_tool: None,
+
             loaded_filename: "model".to_string(),
         }
     }
@@ -1341,11 +1361,194 @@ impl eframe::App for Viewer {
                 
                 if let Ok(mut scene) = self.scene.lock() {
                      // 1. Tool Library
-                     ui.collapsing("Tool Library", |ui| {
-                        ui.add(egui::DragValue::new(&mut scene.0.tool.diameter).speed(0.1).prefix("Diameter: ").suffix(" mm"));
-                        ui.add(egui::DragValue::new(&mut scene.0.tool.length).speed(1.0).prefix("Length: ").suffix(" mm"));
-                        ui.add(egui::DragValue::new(&mut scene.0.tool.corner_radius).speed(0.1).prefix("Corner Rad: ").suffix(" mm"));
-                        ui.add(egui::DragValue::new(&mut scene.0.tool.num_flutes).speed(1.0).prefix("Flutes: "));
+                     ui.collapsing("🔧 Tool Library", |ui| {
+                        // --- Tool List ---
+                        let tool_count = scene.0.tool_library.tools.len();
+                        egui::ScrollArea::vertical().max_height(140.0).show(ui, |ui| {
+                            let mut clicked_idx: Option<usize> = None;
+                            for (i, t) in scene.0.tool_library.tools.iter().enumerate() {
+                                let selected = scene.0.selected_tool_index == Some(i);
+                                let label = format!("T{} — {} (D{:.1})", t.tool_number, t.name, t.diameter);
+                                if ui.selectable_label(selected, &label).clicked() {
+                                    clicked_idx = Some(i);
+                                }
+                            }
+                            if let Some(idx) = clicked_idx {
+                                scene.0.selected_tool_index = Some(idx);
+                                // Apply selected library tool to active tool
+                                let lt = &scene.0.tool_library.tools[idx];
+                                scene.0.tool = Tool::from(lt);
+                            }
+                        });
+
+                        ui.separator();
+
+                        // --- Tool Visualization ---
+                        if let Some(idx) = scene.0.selected_tool_index {
+                            if idx < tool_count {
+                                let tool_ref = scene.0.tool_library.tools[idx].clone();
+                                draw_tool_profile(ui, &tool_ref);
+                            }
+                        }
+
+                        ui.separator();
+
+                        // --- Action Buttons ---
+                        ui.horizontal(|ui| {
+                            if ui.button("Add").clicked() {
+                                scene.0.tool_edit_buffer = LibraryTool {
+                                    tool_number: scene.0.tool_library.next_tool_number(),
+                                    ..LibraryTool::default()
+                                };
+                                scene.0.editing_existing_tool = None;
+                                scene.0.show_tool_editor = true;
+                            }
+                            if scene.0.selected_tool_index.is_some() {
+                                if ui.button("Edit").clicked() {
+                                    let idx = scene.0.selected_tool_index.unwrap();
+                                    if idx < tool_count {
+                                        scene.0.tool_edit_buffer = scene.0.tool_library.tools[idx].clone();
+                                        scene.0.editing_existing_tool = Some(idx);
+                                        scene.0.show_tool_editor = true;
+                                    }
+                                }
+                                if ui.button("Delete").clicked() {
+                                    let idx = scene.0.selected_tool_index.unwrap();
+                                    if idx < tool_count {
+                                        scene.0.tool_library.tools.remove(idx);
+                                        scene.0.tool_library.auto_save();
+                                        if scene.0.tool_library.tools.is_empty() {
+                                            scene.0.selected_tool_index = None;
+                                        } else {
+                                            scene.0.selected_tool_index = Some(idx.min(scene.0.tool_library.tools.len() - 1));
+                                        }
+                                    }
+                                }
+                            }
+                        });
+
+                        ui.horizontal(|ui| {
+                            if ui.button("Import Tool").clicked() {
+                                if let Some(path) = rfd::FileDialog::new()
+                                    .add_filter("JSON Tool", &["json"])
+                                    .pick_file()
+                                {
+                                    match ToolLibrary::import_tool(&path) {
+                                        Ok(mut tool) => {
+                                            tool.tool_number = scene.0.tool_library.next_tool_number();
+                                            scene.0.tool_library.tools.push(tool);
+                                            scene.0.tool_library.auto_save();
+                                            scene.0.selected_tool_index = Some(scene.0.tool_library.tools.len() - 1);
+                                            println!("Imported tool from {:?}", path);
+                                        }
+                                        Err(e) => println!("Import failed: {}", e),
+                                    }
+                                }
+                            }
+                            if scene.0.selected_tool_index.is_some() {
+                                if ui.button("Export Tool").clicked() {
+                                    let idx = scene.0.selected_tool_index.unwrap();
+                                    if idx < scene.0.tool_library.tools.len() {
+                                        let t = &scene.0.tool_library.tools[idx];
+                                        let default_name = format!("{}.json", t.name.replace(' ', "_"));
+                                        if let Some(path) = rfd::FileDialog::new()
+                                            .set_file_name(default_name)
+                                            .add_filter("JSON Tool", &["json"])
+                                            .save_file()
+                                        {
+                                            match ToolLibrary::export_tool(t, &path) {
+                                                Ok(_) => println!("Exported tool to {:?}", path),
+                                                Err(e) => println!("Export failed: {}", e),
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        });
+
+                        ui.horizontal(|ui| {
+                            if ui.button("Export Library").clicked() {
+                                if let Some(path) = rfd::FileDialog::new()
+                                    .set_file_name("tool_library.json")
+                                    .add_filter("JSON Library", &["json"])
+                                    .save_file()
+                                {
+                                    match scene.0.tool_library.save(&path) {
+                                        Ok(_) => println!("Library exported to {:?}", path),
+                                        Err(e) => println!("Library export failed: {}", e),
+                                    }
+                                }
+                            }
+                            if ui.button("Import Library").clicked() {
+                                if let Some(path) = rfd::FileDialog::new()
+                                    .add_filter("JSON Library", &["json"])
+                                    .pick_file()
+                                {
+                                    match ToolLibrary::load(&path) {
+                                        Ok(lib) => {
+                                            scene.0.tool_library = lib;
+                                            scene.0.tool_library.auto_save();
+                                            scene.0.selected_tool_index = if scene.0.tool_library.tools.is_empty() { None } else { Some(0) };
+                                            println!("Library imported from {:?}", path);
+                                        }
+                                        Err(e) => println!("Library import failed: {}", e),
+                                    }
+                                }
+                            }
+                        });
+
+                        // --- Inline Tool Editor ---
+                        if scene.0.show_tool_editor {
+                            ui.separator();
+                            let title = if scene.0.editing_existing_tool.is_some() { "Edit Tool" } else { "New Tool" };
+                            ui.heading(title);
+
+                            ui.horizontal(|ui| {
+                                ui.label("Name:");
+                                ui.text_edit_singleline(&mut scene.0.tool_edit_buffer.name);
+                            });
+                            ui.add(egui::DragValue::new(&mut scene.0.tool_edit_buffer.tool_number).speed(1.0).prefix("Tool #: "));
+
+                            egui::ComboBox::from_label("Type")
+                                .selected_text(scene.0.tool_edit_buffer.tool_type.label())
+                                .show_ui(ui, |ui| {
+                                    for tt in ToolType::all() {
+                                        ui.selectable_value(&mut scene.0.tool_edit_buffer.tool_type, tt.clone(), tt.label());
+                                    }
+                                });
+
+                            ui.add(egui::DragValue::new(&mut scene.0.tool_edit_buffer.diameter).speed(0.1).prefix("Diameter: ").suffix(" mm"));
+                            ui.add(egui::DragValue::new(&mut scene.0.tool_edit_buffer.corner_radius).speed(0.1).prefix("Corner Rad: ").suffix(" mm"));
+                            ui.add(egui::DragValue::new(&mut scene.0.tool_edit_buffer.flute_length).speed(1.0).prefix("Flute Len: ").suffix(" mm"));
+                            ui.add(egui::DragValue::new(&mut scene.0.tool_edit_buffer.num_flutes).speed(1.0).prefix("Flutes: "));
+                            ui.add(egui::DragValue::new(&mut scene.0.tool_edit_buffer.shank_diameter).speed(0.1).prefix("Shank Dia: ").suffix(" mm"));
+                            ui.add(egui::DragValue::new(&mut scene.0.tool_edit_buffer.overall_length).speed(1.0).prefix("Overall Len: ").suffix(" mm"));
+
+                            // Preview of edited tool
+                            let preview = scene.0.tool_edit_buffer.clone();
+                            draw_tool_profile(ui, &preview);
+
+                            ui.horizontal(|ui| {
+                                if ui.button("Save").clicked() {
+                                    let saved_tool = scene.0.tool_edit_buffer.clone();
+                                    if let Some(edit_idx) = scene.0.editing_existing_tool {
+                                        scene.0.tool_library.tools[edit_idx] = saved_tool;
+                                        scene.0.selected_tool_index = Some(edit_idx);
+                                    } else {
+                                        scene.0.tool_library.tools.push(saved_tool);
+                                        scene.0.selected_tool_index = Some(scene.0.tool_library.tools.len() - 1);
+                                    }
+                                    scene.0.tool_library.auto_save();
+                                    // Apply to active tool
+                                    let idx = scene.0.selected_tool_index.unwrap();
+                                    scene.0.tool = Tool::from(&scene.0.tool_library.tools[idx]);
+                                    scene.0.show_tool_editor = false;
+                                }
+                                if ui.button("Cancel").clicked() {
+                                    scene.0.show_tool_editor = false;
+                                }
+                            });
+                        }
                      });
                      
                      ui.separator();
@@ -1382,14 +1585,14 @@ impl eframe::App for Viewer {
                          let mut min_z = f32::INFINITY;
                          let mut max_z = f32::NEG_INFINITY;
                          let mut found = false;
-                         
+
                          // Helper to update bounds
                          let mut update = |z: f32| {
                              if z < min_z { min_z = z; }
                              if z > max_z { max_z = z; }
                              found = true;
                          };
-                         
+
                          // Check Selection
                          if let Some(loop_pts) = &scene.0.selected_loop {
                              for p in loop_pts { update(p.z as f32); }
@@ -1397,15 +1600,26 @@ impl eframe::App for Viewer {
                              update(face.bounds.min().z);
                              update(face.bounds.max().z);
                          }
-                         
+
                          if found {
-                             // User Request: Start Z passes at top of geometry.
-                             scene.0.cam_start_z = max_z; 
-                             
-                             // End Z: Bottom of geometry?
-                             // Typically we want to cut the whole feature.
-                             scene.0.cam_end_z = min_z;
-                             
+                             if scene.0.strategy == ToolpathStrategy::Facing {
+                                 // Facing: Start Z = stock top, End Z = selected face
+                                 // The face is the target surface we want to cut down to
+                                 if let Some(stock) = scene.0.stock_aabb {
+                                     scene.0.cam_start_z = stock.max().z;
+                                 } else {
+                                     scene.0.cam_start_z = max_z + 5.0; // fallback
+                                 }
+                                 // End Z at the face (use max_z for flat faces, min_z for angled)
+                                 scene.0.cam_end_z = min_z;
+                                 println!("Facing Auto Z: start={:.2} (stock top) end={:.2} (face)", scene.0.cam_start_z, scene.0.cam_end_z);
+                             } else {
+                                 // Other strategies: Start at top of selection, end at bottom
+                                 scene.0.cam_start_z = max_z;
+                                 scene.0.cam_end_z = min_z;
+                                 println!("Auto Z: start={:.2} end={:.2}", scene.0.cam_start_z, scene.0.cam_end_z);
+                             }
+
                              // Safety: Ensure we aren't plunging 50mm in one go.
                              if scene.0.cut_params.depth_of_cut > 5.0 {
                                  println!("Auto-adjusting Depth of Cut to safe default (1.0mm) to prevent full-length plunge.");
@@ -1428,6 +1642,12 @@ impl eframe::App for Viewer {
                             ui.selectable_value(&mut scene.0.strategy, ToolpathStrategy::Adaptive, "Adaptive");
                         });
                         
+                     if scene.0.strategy == ToolpathStrategy::Facing {
+                         ui.label("Facing Mode:");
+                         ui.radio_value(&mut scene.0.facing_mode, FacingMode::RoughClearing, "Rough Clearing");
+                         ui.radio_value(&mut scene.0.facing_mode, FacingMode::SurfaceFinish, "Surface Finish");
+                     }
+
                      if scene.0.strategy == ToolpathStrategy::Contour {
                          ui.horizontal(|ui| {
                              ui.label("Side:");
@@ -1481,7 +1701,23 @@ impl eframe::App for Viewer {
                         match scene.0.strategy {
                             ToolpathStrategy::Facing => {
                                 if let Some(stock) = scene.0.stock_aabb {
-                                     moves = crate::toolpath::generate_facing(&stock, &scene.0.tool, &scene.0.cut_params);
+                                     let face_loops = get_target_loops(&scene.0);
+                                     println!("Facing ({:?}): stock_top={:.2} start_z={:.2} end_z={:.2} doc={:.2} loops={}",
+                                         scene.0.facing_mode, stock.max().z, scene.0.cam_start_z, scene.0.cam_end_z,
+                                         scene.0.cut_params.depth_of_cut, face_loops.len());
+                                     moves = crate::toolpath::generate_facing(
+                                         &stock,
+                                         &scene.0.tool,
+                                         &scene.0.cut_params,
+                                         scene.0.cam_start_z,
+                                         scene.0.cam_end_z,
+                                         scene.0.entry_strategy,
+                                         scene.0.ramp_angle,
+                                         scene.0.facing_mode,
+                                         &face_loops,
+                                     );
+                                } else {
+                                    println!("Facing requires stock to be defined. Generate stock first.");
                                 }
                             },
                             ToolpathStrategy::Pocketing => {
