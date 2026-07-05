@@ -1,4 +1,4 @@
-# OpenCam Viewer
+# OpenCAM
 
 A desktop CAM (Computer-Aided Manufacturing) application built in Rust for CNC machining workflows. Load 3D models, select faces and edges, generate toolpaths, and export G-code — all from a single native application.
 
