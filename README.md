@@ -94,4 +94,6 @@ The release binary will be at `target/release/opencam_viewer.exe`.
 
 ## License
 
-Internal / Private use.
+This project is licensed under the **GNU General Public License v3.0** — see the [LICENSE](LICENSE) file for full terms.
+
+Copyright (C) 2026 Tibiaworx. You may use, modify, and distribute this software (including commercially), but any distributed derivative work must also be released as open source under the GPL.
